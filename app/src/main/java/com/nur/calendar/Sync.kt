@@ -75,6 +75,52 @@ object Sync {
         rpc("delete_share", JSONObject().put("p_code", code))
     }
 
+    // ───────── Full backup (includes symptoms, moods and notes) ─────────
+
+    data class Backup(val data: AppData, val updatedAt: String)
+
+    fun pushBackup(code: String, d: AppData) {
+        val period = JSONArray()
+        d.periodDays.sorted().forEach { period.put(it.toString()) }
+        val p = JSONObject()
+        p.put("period", period)
+        p.put("logs", logsToJson(d.logs))
+        p.put("cycle", d.cycleLength)
+        p.put("plen", d.periodLength)
+        p.put("mon", d.mondayFirst)
+        p.put("ram", ramadansToJson(d.ramadans))
+        if (d.syncRole == "owner") p.put("scode", d.syncCode)
+        rpc("put_backup", JSONObject().put("p_code", code).put("p_data", p))
+    }
+
+    fun deleteBackup(code: String) {
+        rpc("delete_backup", JSONObject().put("p_code", code))
+    }
+
+    /** Returns null if the code does not exist. */
+    fun pullBackup(code: String): Backup? {
+        val txt = rpc("get_backup", JSONObject().put("p_code", code)).trim()
+        if (txt.isEmpty() || txt == "null") return null
+        val o = JSONObject(txt)
+        val data = o.getJSONObject("data")
+        val period = mutableSetOf<LocalDate>()
+        data.optJSONArray("period")?.let { a ->
+            for (i in 0 until a.length()) period.add(LocalDate.parse(a.getString(i)))
+        }
+        val scode = data.optString("scode", "")
+        val d = AppData(
+            periodDays = period,
+            logs = logsFromJson(data.optJSONObject("logs")),
+            cycleLength = data.optInt("cycle", 28),
+            periodLength = data.optInt("plen", 5),
+            mondayFirst = data.optBoolean("mon", false),
+            ramadans = ramadansFromJson(data.optJSONArray("ram")),
+            syncCode = scode,
+            syncRole = if (scode.isNotEmpty()) "owner" else ""
+        )
+        return Backup(d, o.optString("updated_at", ""))
+    }
+
     /** Returns null if the code does not exist. */
     fun pull(code: String): Remote? {
         val txt = rpc("get_share", JSONObject().put("p_code", code)).trim()

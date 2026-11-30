@@ -41,6 +41,10 @@ class AppState(private val context: Context) {
     // Sharing state
     var syncStatus by mutableStateOf("")
 
+    // Backup state (kept in memory only, so saving it never triggers another backup)
+    var backupStatus by mutableStateOf("")
+    var lastBackupAt by mutableStateOf("")
+
     private var pushScheduled = false
 
     fun change(f: (AppData) -> AppData) {
@@ -78,7 +82,11 @@ class AppState(private val context: Context) {
     // ───────── Sharing ─────────
 
     private fun schedulePush() {
-        if (data.syncRole != "owner" || !SyncConfig.enabled) return
+        if (!SyncConfig.enabled) return
+        val d = data
+        val share = d.syncRole == "owner"
+        val backup = d.backupCode.isNotEmpty() && d.syncRole != "viewer"
+        if (!share && !backup) return
         synchronized(this) {
             if (pushScheduled) return
             pushScheduled = true
@@ -87,6 +95,77 @@ class AppState(private val context: Context) {
             Thread.sleep(2000)
             synchronized(this) { pushScheduled = false }
             pushNow()
+            pushBackupNow()
+        }
+    }
+
+    private fun pushBackupNow() {
+        val d = data
+        if (d.backupCode.isEmpty() || d.syncRole == "viewer" || !SyncConfig.enabled) return
+        try {
+            Sync.pushBackup(d.backupCode, d)
+            lastBackupAt = java.time.OffsetDateTime.now().toString()
+            backupStatus = "Backup is up to date"
+        } catch (e: Exception) {
+            backupStatus = "Couldn't reach the server. It will retry on the next change."
+        }
+    }
+
+    fun backupNow() {
+        if (data.backupCode.isEmpty()) return
+        backupStatus = "Backing up…"
+        thread { pushBackupNow() }
+    }
+
+    fun startBackup() {
+        if (!SyncConfig.enabled) {
+            backupStatus = "Backup isn't set up yet."
+            return
+        }
+        change { it.copy(backupCode = Sync.newCode()) }
+        backupNow()
+    }
+
+    fun stopBackup() {
+        val d = data
+        if (d.backupCode.isNotEmpty() && SyncConfig.enabled) {
+            thread {
+                try {
+                    Sync.deleteBackup(d.backupCode)
+                } catch (e: Exception) {
+                    // best effort
+                }
+            }
+        }
+        change { it.copy(backupCode = "") }
+        lastBackupAt = ""
+        backupStatus = ""
+    }
+
+    /** Replaces everything on this phone with the backup stored under [input]. */
+    fun restoreBackup(input: String) {
+        val code = Sync.normalize(input)
+        if (!SyncConfig.enabled) {
+            backupStatus = "Backup isn't set up yet."
+            return
+        }
+        if (code.length != 12) {
+            backupStatus = "The recovery code has 12 characters."
+            return
+        }
+        backupStatus = "Restoring…"
+        thread {
+            try {
+                val r = Sync.pullBackup(code)
+                if (r == null) {
+                    backupStatus = "Recovery code not found. Please check it and try again."
+                } else {
+                    change { r.data.copy(backupCode = code) }
+                    backupStatus = "Restored. Your data is back on this phone."
+                }
+            } catch (e: Exception) {
+                backupStatus = "Couldn't connect. Check the internet and try again."
+            }
         }
     }
 
@@ -263,6 +342,7 @@ fun NurApp(state: AppState) {
     LaunchedEffect(Unit) {
         state.checkUpdate(silent = true)
         state.refreshSync()
+        state.backupNow()
     }
     // A viewer phone refreshes itself every minute while the app is open.
     LaunchedEffect(state.data.syncRole) {

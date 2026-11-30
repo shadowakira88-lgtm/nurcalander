@@ -532,6 +532,8 @@ fun SettingsScreen(state: AppState) {
             }
         }
 
+        if (data.syncRole != "viewer") BackupCard(state)
+
         ShareCard(state)
 
         SectionCard("App update") {
@@ -674,6 +676,84 @@ fun ShareCard(state: AppState) {
                 }) { Text("Connect") }
             },
             dismissButton = { TextButton(onClick = { joining = false }) { Text("Cancel") } }
+        )
+    }
+}
+
+// ───────────────────────── Backup card ─────────────────────────
+
+@Composable
+fun BackupCard(state: AppState) {
+    val data = state.data
+    val clipboard = LocalClipboardManager.current
+    var restoring by remember { mutableStateOf(false) }
+    var codeInput by remember { mutableStateOf("") }
+
+    SectionCard("Backup & restore") {
+        if (data.backupCode.isNotEmpty()) {
+            Text("Recovery code", fontSize = 12.sp)
+            Text(
+                Sync.pretty(data.backupCode),
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                "Your data is backed up online automatically after every change. " +
+                    "Save this code somewhere safe: you need it to restore your data on a new phone. " +
+                    "The backup includes your symptoms, moods and notes.",
+                fontSize = 12.sp
+            )
+            if (state.lastBackupAt.isNotEmpty()) {
+                Text("Last backup: ${prettyTime(state.lastBackupAt)}", fontSize = 13.sp)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { clipboard.setText(AnnotatedString(Sync.pretty(data.backupCode))) }) {
+                    Text("Copy code")
+                }
+                OutlinedButton(onClick = { state.backupNow() }) { Text("Back up now") }
+            }
+            TextButton(onClick = { state.stopBackup() }) { Text("Turn off backup and delete online copy") }
+        } else if (!SyncConfig.enabled) {
+            Text("Backup isn't set up yet.", fontSize = 13.sp)
+        } else {
+            Text(
+                "Keep your data safe online so you can get it back after changing or resetting your phone.",
+                fontSize = 13.sp
+            )
+            Button(onClick = { state.startBackup() }, modifier = Modifier.fillMaxWidth()) {
+                Text("Turn on backup")
+            }
+            OutlinedButton(onClick = { restoring = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("Restore from backup")
+            }
+        }
+        if (state.backupStatus.isNotEmpty()) {
+            Text(state.backupStatus, fontSize = 13.sp)
+        }
+    }
+
+    if (restoring) {
+        AlertDialog(
+            onDismissRequest = { restoring = false },
+            title = { Text("Restore from backup") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Enter your recovery code. This replaces all data currently on this phone.", fontSize = 13.sp)
+                    OutlinedTextField(
+                        value = codeInput,
+                        onValueChange = { codeInput = it },
+                        label = { Text("12-character code") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    state.restoreBackup(codeInput)
+                    restoring = false
+                }) { Text("Restore") }
+            },
+            dismissButton = { TextButton(onClick = { restoring = false }) { Text("Cancel") } }
         )
     }
 }

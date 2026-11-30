@@ -35,7 +35,9 @@ data class AppData(
     /** Sharing: "" = off, "owner" = this phone shares, "viewer" = this phone views a shared calendar. */
     val syncCode: String = "",
     val syncRole: String = "",
-    val syncedAt: String = ""
+    val syncedAt: String = "",
+    /** Online backup: "" = off, otherwise the recovery code. */
+    val backupCode: String = ""
 )
 
 fun ramadansToJson(list: List<Ramadan>): JSONArray {
@@ -52,6 +54,34 @@ fun ramadansFromJson(a: JSONArray?): List<Ramadan> {
     for (i in 0 until a.length()) {
         val o = a.getJSONObject(i)
         out.add(Ramadan(LocalDate.parse(o.getString("s")), LocalDate.parse(o.getString("e")), o.optInt("m", 0)))
+    }
+    return out
+}
+
+fun logsToJson(logs: Map<LocalDate, DayLog>): JSONObject {
+    val o = JSONObject()
+    for ((date, l) in logs) {
+        if (l.isEmpty) continue
+        val sym = JSONArray()
+        l.symptoms.forEach { sym.put(it) }
+        o.put(
+            date.toString(),
+            JSONObject().put("flow", l.flow).put("sym", sym).put("mood", l.mood).put("note", l.note)
+        )
+    }
+    return o
+}
+
+fun logsFromJson(o: JSONObject?): Map<LocalDate, DayLog> {
+    if (o == null) return emptyMap()
+    val out = mutableMapOf<LocalDate, DayLog>()
+    for (key in o.keys()) {
+        val l = o.getJSONObject(key)
+        val sym = mutableSetOf<String>()
+        l.optJSONArray("sym")?.let { a ->
+            for (i in 0 until a.length()) sym.add(a.getString(i))
+        }
+        out[LocalDate.parse(key)] = DayLog(l.optInt("flow", 0), sym, l.optString("mood", ""), l.optString("note", ""))
     }
     return out
 }
@@ -111,7 +141,8 @@ class Store(context: Context) {
                 snoozeUntil = j.optString("snooze", "").takeIf { it.isNotEmpty() }?.let { LocalDate.parse(it) },
                 syncCode = j.optString("code", ""),
                 syncRole = j.optString("role", ""),
-                syncedAt = j.optString("synced", "")
+                syncedAt = j.optString("synced", ""),
+                backupCode = j.optString("bcode", "")
             )
         } catch (e: Exception) {
             // Keep a copy of unreadable data instead of silently losing it.
@@ -147,6 +178,7 @@ class Store(context: Context) {
         j.put("code", d.syncCode)
         j.put("role", d.syncRole)
         j.put("synced", d.syncedAt)
+        j.put("bcode", d.backupCode)
         prefs.edit().putString("data", j.toString()).apply()
     }
 }

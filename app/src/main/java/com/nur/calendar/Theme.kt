@@ -10,6 +10,7 @@ val RoseLight = Color(0xFFFFD9E3)
 val Teal = Color(0xFF00897B)
 val TealLight = Color(0xFFB2DFDB)
 val Ink = Color(0xFF3E001D)
+val RamadanGold = Color(0xFFFFE7A0)
 
 private val LightColors = lightColorScheme(
     primary = Rose,

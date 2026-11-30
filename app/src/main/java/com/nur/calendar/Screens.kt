@@ -43,7 +43,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -65,6 +67,9 @@ fun CalendarScreen(state: AppState, openSettings: () -> Unit) {
     var selected by remember { mutableStateOf<LocalDate?>(null) }
     val (headline, detail) = statusText(fc)
     val todayLogged = today in data.periodDays
+    val viewer = data.syncRole == "viewer"
+    var showActual by remember { mutableStateOf(false) }
+    val pending = fc.pendingStart
 
     Column(
         Modifier
@@ -93,6 +98,35 @@ fun CalendarScreen(state: AppState, openSettings: () -> Unit) {
                     TextButton(onClick = openSettings) { Text("Update") }
                 }
             }
+            Spacer(Modifier.height(12.dp))
+        }
+
+        if (viewer) {
+            Card(
+                Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Row(
+                    Modifier.padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "👀 Viewing the shared calendar (view only)\nLast updated: ${prettyTime(data.syncedAt)}",
+                        Modifier.weight(1f),
+                        fontSize = 13.sp
+                    )
+                    TextButton(onClick = { state.refreshSync() }) { Text("Refresh") }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        } else if (pending != null) {
+            ConfirmCard(
+                start = pending,
+                len = fc.periodLength,
+                onYes = { state.logPeriod(pending, fc.periodLength) },
+                onDifferent = { showActual = true },
+                onLater = { state.snoozeUntil(today.plusDays(1)) }
+            )
             Spacer(Modifier.height(12.dp))
         }
 
@@ -143,16 +177,18 @@ fun CalendarScreen(state: AppState, openSettings: () -> Unit) {
         }
         Spacer(Modifier.height(4.dp))
 
-        MonthGrid(month, fc, data, today) { selected = it }
+        MonthGrid(month, fc, data, today) { if (!viewer) selected = it }
 
         Spacer(Modifier.height(12.dp))
         Legend()
         Spacer(Modifier.height(16.dp))
 
-        Button(
-            onClick = { state.setPeriodDay(today, !todayLogged) },
-            modifier = Modifier.fillMaxWidth()
-        ) { Text(if (todayLogged) "Unmark today as period day" else "🩸  Period today") }
+        if (!viewer) {
+            Button(
+                onClick = { state.setPeriodDay(today, !todayLogged) },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(if (todayLogged) "Unmark today as period day" else "🩸  Period today") }
+        }
 
         Spacer(Modifier.height(12.dp))
         Text(
@@ -164,6 +200,10 @@ fun CalendarScreen(state: AppState, openSettings: () -> Unit) {
 
     selected?.let { d ->
         DayDialog(d, state) { selected = null }
+    }
+
+    if (showActual) {
+        ActualPeriodDialog(fc.periodLength, onSave = { s, n -> state.logPeriod(s, n) }) { showActual = false }
     }
 }
 
@@ -214,6 +254,7 @@ fun DayCell(
     val predicted = date in fc.predictedDays
     val ovulation = date in fc.ovulationDays
     val fertile = date in fc.fertileDays
+    val ramadan = data.ramadans.any { !date.isBefore(it.start) && !date.isAfter(it.end) }
     val hasLog = data.logs[date]?.let { !it.isEmpty && (it.symptoms.isNotEmpty() || it.mood.isNotEmpty() || it.note.isNotBlank()) } ?: false
 
     val bg = when {
@@ -221,6 +262,7 @@ fun DayCell(
         predicted -> cs.primaryContainer
         ovulation -> Teal
         fertile -> TealLight
+        ramadan -> RamadanGold
         else -> Color.Transparent
     }
     val fg = when {
@@ -268,6 +310,7 @@ fun Legend() {
         LegendItem(RoseLight, "Predicted")
         LegendItem(TealLight, "Fertile")
         LegendItem(Teal, "Ovulation")
+        LegendItem(RamadanGold, "Ramadan")
     }
 }
 
@@ -281,7 +324,7 @@ fun LegendItem(color: Color, label: String) {
                 .background(color)
         )
         Spacer(Modifier.width(4.dp))
-        Text(label, fontSize = 12.sp)
+        Text(label, fontSize = 11.sp)
     }
 }
 
@@ -311,6 +354,9 @@ fun DayDialog(date: LocalDate, state: AppState, onDismiss: () -> Unit) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Period day", Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
                     Switch(checked = period, onCheckedChange = { period = it })
+                }
+                if (period && state.data.ramadans.any { !date.isBefore(it.start) && !date.isAfter(it.end) }) {
+                    Text("🌙 This day is in Ramadan, so it counts as a fast to make up.", fontSize = 12.sp)
                 }
                 if (period) {
                     Spacer(Modifier.height(8.dp))
@@ -466,7 +512,7 @@ fun SettingsScreen(state: AppState) {
             color = MaterialTheme.colorScheme.primary
         )
 
-        SectionCard("Cycle") {
+        if (data.syncRole != "viewer") SectionCard("Cycle") {
             Stepper("Cycle length (days)", data.cycleLength, 20..45) { v -> state.change { it.copy(cycleLength = v) } }
             Stepper("Period length (days)", data.periodLength, 2..10) { v -> state.change { it.copy(periodLength = v) } }
             Text(
@@ -485,6 +531,8 @@ fun SettingsScreen(state: AppState) {
                 )
             }
         }
+
+        ShareCard(state)
 
         SectionCard("App update") {
             Text("Version ${BuildConfig.VERSION_NAME}")
@@ -542,5 +590,90 @@ fun Stepper(label: String, value: Int, range: IntRange, onChange: (Int) -> Unit)
         OutlinedButton(onClick = { if (value > range.first) onChange(value - 1) }) { Text("−") }
         Text("$value", Modifier.padding(horizontal = 12.dp), fontWeight = FontWeight.Bold)
         OutlinedButton(onClick = { if (value < range.last) onChange(value + 1) }) { Text("+") }
+    }
+}
+
+// ───────────────────────── Sharing card ─────────────────────────
+
+@Composable
+fun ShareCard(state: AppState) {
+    val data = state.data
+    val clipboard = LocalClipboardManager.current
+    var joining by remember { mutableStateOf(false) }
+    var codeInput by remember { mutableStateOf("") }
+
+    SectionCard("Share with partner") {
+        when (data.syncRole) {
+            "owner" -> {
+                Text("Share code", fontSize = 12.sp)
+                Text(
+                    Sync.pretty(data.syncCode),
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "On your partner's phone, open Settings > Share with partner > View partner's calendar and enter this code. " +
+                        "They will only see period dates, predictions and Ramadan make-up days. Symptoms, moods and notes stay private.",
+                    fontSize = 12.sp
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { clipboard.setText(AnnotatedString(Sync.pretty(data.syncCode))) }) {
+                        Text("Copy code")
+                    }
+                    OutlinedButton(onClick = { state.refreshSync() }) { Text("Sync now") }
+                }
+                TextButton(onClick = { state.stopSharing() }) { Text("Stop sharing") }
+            }
+            "viewer" -> {
+                Text("Viewing a shared calendar", fontWeight = FontWeight.SemiBold)
+                Text("Last updated: ${prettyTime(data.syncedAt)}", fontSize = 13.sp)
+                Text("This phone refreshes automatically while the app is open.", fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { state.refreshSync() }) { Text("Refresh now") }
+                    TextButton(onClick = { state.stopSharing() }) { Text("Stop viewing") }
+                }
+            }
+            else -> {
+                if (!SyncConfig.enabled) {
+                    Text("Sharing isn't set up yet.", fontSize = 13.sp)
+                } else {
+                    Text(
+                        "Let your partner see when your next period is expected, and when it should end.",
+                        fontSize = 13.sp
+                    )
+                    Button(onClick = { state.startSharing() }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Share my calendar")
+                    }
+                    OutlinedButton(onClick = { joining = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text("View partner's calendar")
+                    }
+                }
+            }
+        }
+        if (state.syncStatus.isNotEmpty()) {
+            Text(state.syncStatus, fontSize = 13.sp)
+        }
+    }
+
+    if (joining) {
+        AlertDialog(
+            onDismissRequest = { joining = false },
+            title = { Text("Enter share code") },
+            text = {
+                OutlinedTextField(
+                    value = codeInput,
+                    onValueChange = { codeInput = it },
+                    label = { Text("12-character code") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    state.joinAsViewer(codeInput)
+                    joining = false
+                }) { Text("Connect") }
+            },
+            dismissButton = { TextButton(onClick = { joining = false }) { Text("Cancel") } }
+        )
     }
 }

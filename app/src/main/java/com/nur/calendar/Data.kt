@@ -4,7 +4,11 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
+import java.util.Locale
 import kotlin.math.roundToInt
 
 data class DayLog(
@@ -16,13 +20,59 @@ data class DayLog(
     val isEmpty: Boolean get() = flow == 0 && symptoms.isEmpty() && mood.isEmpty() && note.isBlank()
 }
 
+/** A Ramadan month. [madeUp] = how many missed fasts have been made up for it. */
+data class Ramadan(val start: LocalDate, val end: LocalDate, val madeUp: Int = 0)
+
 data class AppData(
     val periodDays: Set<LocalDate> = emptySet(),
     val logs: Map<LocalDate, DayLog> = emptyMap(),
     val cycleLength: Int = 28,
     val periodLength: Int = 5,
-    val mondayFirst: Boolean = false
+    val mondayFirst: Boolean = false,
+    val ramadans: List<Ramadan> = emptyList(),
+    /** Hide the "is the prediction right?" card until this date. */
+    val snoozeUntil: LocalDate? = null,
+    /** Sharing: "" = off, "owner" = this phone shares, "viewer" = this phone views a shared calendar. */
+    val syncCode: String = "",
+    val syncRole: String = "",
+    val syncedAt: String = ""
 )
+
+fun ramadansToJson(list: List<Ramadan>): JSONArray {
+    val a = JSONArray()
+    list.forEach {
+        a.put(JSONObject().put("s", it.start.toString()).put("e", it.end.toString()).put("m", it.madeUp))
+    }
+    return a
+}
+
+fun ramadansFromJson(a: JSONArray?): List<Ramadan> {
+    if (a == null) return emptyList()
+    val out = mutableListOf<Ramadan>()
+    for (i in 0 until a.length()) {
+        val o = a.getJSONObject(i)
+        out.add(Ramadan(LocalDate.parse(o.getString("s")), LocalDate.parse(o.getString("e")), o.optInt("m", 0)))
+    }
+    return out
+}
+
+fun prettyTime(iso: String): String {
+    if (iso.isBlank()) return "never"
+    return try {
+        OffsetDateTime.parse(iso).atZoneSameInstant(ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofPattern("d MMM, HH:mm", Locale.ENGLISH))
+    } catch (e: Exception) {
+        iso
+    }
+}
+
+/** Logged period days that fall inside a Ramadan = fasts to make up. */
+fun ramadanOwed(d: AppData, r: Ramadan): Int =
+    d.periodDays.count { !it.isBefore(r.start) && !it.isAfter(r.end) }
+
+/** Predicted (not yet logged) period days inside a Ramadan. */
+fun ramadanPredicted(fc: Forecast, r: Ramadan): Int =
+    fc.predictedDays.count { !it.isBefore(r.start) && !it.isAfter(r.end) && it !in fc.data.periodDays }
 
 class Store(context: Context) {
     private val prefs = context.getSharedPreferences("nur_calendar", Context.MODE_PRIVATE)
@@ -56,7 +106,12 @@ class Store(context: Context) {
                 logs = logs,
                 cycleLength = j.optInt("cycle", 28),
                 periodLength = j.optInt("plen", 5),
-                mondayFirst = j.optBoolean("mon", false)
+                mondayFirst = j.optBoolean("mon", false),
+                ramadans = ramadansFromJson(j.optJSONArray("ram")),
+                snoozeUntil = j.optString("snooze", "").takeIf { it.isNotEmpty() }?.let { LocalDate.parse(it) },
+                syncCode = j.optString("code", ""),
+                syncRole = j.optString("role", ""),
+                syncedAt = j.optString("synced", "")
             )
         } catch (e: Exception) {
             // Keep a copy of unreadable data instead of silently losing it.
@@ -87,6 +142,11 @@ class Store(context: Context) {
         j.put("cycle", d.cycleLength)
         j.put("plen", d.periodLength)
         j.put("mon", d.mondayFirst)
+        j.put("ram", ramadansToJson(d.ramadans))
+        j.put("snooze", d.snoozeUntil?.toString() ?: "")
+        j.put("code", d.syncCode)
+        j.put("role", d.syncRole)
+        j.put("synced", d.syncedAt)
         prefs.edit().putString("data", j.toString()).apply()
     }
 }
@@ -135,6 +195,19 @@ class Forecast(val data: AppData, val today: LocalDate) {
     val periodLength: Int = Cycle.avgPeriod(periods, data.periodLength)
     val lastPeriod: PeriodRange? = periods.lastOrNull()
     val nextStart: LocalDate? = lastPeriod?.start?.plusDays(cycleLength.toLong())
+    val nextEnd: LocalDate? = nextStart?.plusDays((periodLength - 1).toLong())
+
+    /**
+     * After two logged periods the app predicts the next one on its own. Once the predicted
+     * start date arrives, the user only has to confirm whether the prediction was right.
+     */
+    val pendingStart: LocalDate? = run {
+        val ns = nextStart
+        val snooze = data.snoozeUntil
+        if (periods.size >= 2 && ns != null && !today.isBefore(ns) &&
+            (snooze == null || !today.isBefore(snooze))
+        ) ns else null
+    }
 
     val predictedDays = mutableSetOf<LocalDate>()
     val fertileDays = mutableSetOf<LocalDate>()
@@ -173,12 +246,13 @@ fun statusText(fc: Forecast): Pair<String, String> {
             "Tap any day on the calendar and mark it as a period day to start tracking. Predictions get better after a few cycles."
         )
 
+    val dfmt = DateTimeFormatter.ofPattern("d MMM", Locale.ENGLISH)
     val current = fc.periods.firstOrNull { !today.isBefore(it.start) && !today.isAfter(it.end) }
+    val until = fc.nextStart?.let { ChronoUnit.DAYS.between(today, it) } ?: 0L
     val head: String
     if (current != null) {
         head = "Period day ${ChronoUnit.DAYS.between(current.start, today) + 1}"
     } else {
-        val until = fc.nextStart?.let { ChronoUnit.DAYS.between(today, it) } ?: 0L
         head = when {
             until > 1L -> "Next period in $until days"
             until == 1L -> "Next period tomorrow"
@@ -190,6 +264,13 @@ fun statusText(fc: Forecast): Pair<String, String> {
     val parts = mutableListOf<String>()
     val cycleDay = ChronoUnit.DAYS.between(last.start, today) + 1
     if (cycleDay >= 1) parts.add("Cycle day $cycleDay")
+    if (current != null) {
+        val expectedEnd = if (current.end.isAfter(today)) current.end
+        else current.start.plusDays((fc.periodLength - 1).toLong())
+        if (!expectedEnd.isBefore(today)) parts.add("Expected to end ${expectedEnd.format(dfmt)}")
+    } else if (fc.nextStart != null && fc.nextEnd != null && until >= 0L) {
+        parts.add("Expected ${fc.nextStart.format(dfmt)} – ${fc.nextEnd.format(dfmt)}")
+    }
     parts.add("Avg cycle ${fc.cycleLength} days")
     if (today in fc.ovulationDays) parts.add("Estimated ovulation day")
     else if (today in fc.fertileDays) parts.add("In fertile window")

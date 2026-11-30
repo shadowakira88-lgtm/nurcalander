@@ -35,9 +35,7 @@ data class AppData(
     /** Sharing: "" = off, "owner" = this phone shares, "viewer" = this phone views a shared calendar. */
     val syncCode: String = "",
     val syncRole: String = "",
-    val syncedAt: String = "",
-    /** Online backup: "" = off, otherwise the recovery code. */
-    val backupCode: String = ""
+    val syncedAt: String = ""
 )
 
 fun ramadansToJson(list: List<Ramadan>): JSONArray {
@@ -141,8 +139,7 @@ class Store(context: Context) {
                 snoozeUntil = j.optString("snooze", "").takeIf { it.isNotEmpty() }?.let { LocalDate.parse(it) },
                 syncCode = j.optString("code", ""),
                 syncRole = j.optString("role", ""),
-                syncedAt = j.optString("synced", ""),
-                backupCode = j.optString("bcode", "")
+                syncedAt = j.optString("synced", "")
             )
         } catch (e: Exception) {
             // Keep a copy of unreadable data instead of silently losing it.
@@ -178,7 +175,6 @@ class Store(context: Context) {
         j.put("code", d.syncCode)
         j.put("role", d.syncRole)
         j.put("synced", d.syncedAt)
-        j.put("bcode", d.backupCode)
         prefs.edit().putString("data", j.toString()).apply()
     }
 }

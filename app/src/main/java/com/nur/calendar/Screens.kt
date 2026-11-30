@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -46,6 +47,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -532,7 +535,7 @@ fun SettingsScreen(state: AppState) {
             }
         }
 
-        if (data.syncRole != "viewer") BackupCard(state)
+        if (data.syncRole != "viewer") AccountCard(state)
 
         ShareCard(state)
 
@@ -680,80 +683,90 @@ fun ShareCard(state: AppState) {
     }
 }
 
-// ───────────────────────── Backup card ─────────────────────────
+// ───────────────────────── Account & backup card ─────────────────────────
 
 @Composable
-fun BackupCard(state: AppState) {
-    val data = state.data
-    val clipboard = LocalClipboardManager.current
-    var restoring by remember { mutableStateOf(false) }
-    var codeInput by remember { mutableStateOf("") }
+fun AccountCard(state: AppState) {
+    val session = state.session
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
 
-    SectionCard("Backup & restore") {
-        if (data.backupCode.isNotEmpty()) {
-            Text("Recovery code", fontSize = 12.sp)
+    SectionCard("Account & backup") {
+        if (session != null) {
+            Text("Signed in as", fontSize = 12.sp)
+            Text(session.email, fontWeight = FontWeight.SemiBold)
             Text(
-                Sync.pretty(data.backupCode),
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                "Your data is backed up online automatically after every change. " +
-                    "Save this code somewhere safe: you need it to restore your data on a new phone. " +
-                    "The backup includes your symptoms, moods and notes.",
+                "Your data is backed up online automatically after every change, including symptoms, moods and notes. " +
+                    "On a new phone, just sign in and everything comes back.",
                 fontSize = 12.sp
             )
             if (state.lastBackupAt.isNotEmpty()) {
                 Text("Last backup: ${prettyTime(state.lastBackupAt)}", fontSize = 13.sp)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { clipboard.setText(AnnotatedString(Sync.pretty(data.backupCode))) }) {
-                    Text("Copy code")
-                }
                 OutlinedButton(onClick = { state.backupNow() }) { Text("Back up now") }
+                OutlinedButton(onClick = { state.signOut() }) { Text("Sign out") }
             }
-            TextButton(onClick = { state.stopBackup() }) { Text("Turn off backup and delete online copy") }
+            TextButton(onClick = { state.deleteOnlineBackup() }) { Text("Delete my online backup") }
         } else if (!SyncConfig.enabled) {
-            Text("Backup isn't set up yet.", fontSize = 13.sp)
+            Text("Online accounts aren't set up yet.", fontSize = 13.sp)
         } else {
             Text(
-                "Keep your data safe online so you can get it back after changing or resetting your phone.",
+                "Sign in to back up your data online. If you change phones, sign in again and everything comes back.",
                 fontSize = 13.sp
             )
-            Button(onClick = { state.startBackup() }, modifier = Modifier.fillMaxWidth()) {
-                Text("Turn on backup")
-            }
-            OutlinedButton(onClick = { restoring = true }, modifier = Modifier.fillMaxWidth()) {
-                Text("Restore from backup")
+            OutlinedTextField(
+                value = email,
+                onValueChange = { email = it },
+                label = { Text("Email") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("Password (at least 6 characters)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { state.signIn(email, password) },
+                    enabled = !state.busy,
+                    modifier = Modifier.weight(1f)
+                ) { Text("Sign in") }
+                OutlinedButton(
+                    onClick = { state.createAccount(email, password) },
+                    enabled = !state.busy,
+                    modifier = Modifier.weight(1f)
+                ) { Text("Create account") }
             }
         }
-        if (state.backupStatus.isNotEmpty()) {
-            Text(state.backupStatus, fontSize = 13.sp)
+        if (state.accountStatus.isNotEmpty()) {
+            Text(state.accountStatus, fontSize = 13.sp)
         }
     }
 
-    if (restoring) {
+    val found = state.conflict
+    if (found != null) {
         AlertDialog(
-            onDismissRequest = { restoring = false },
-            title = { Text("Restore from backup") },
+            onDismissRequest = { },
+            title = { Text("Backup found") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Enter your recovery code. This replaces all data currently on this phone.", fontSize = 13.sp)
-                    OutlinedTextField(
-                        value = codeInput,
-                        onValueChange = { codeInput = it },
-                        label = { Text("12-character code") },
-                        singleLine = true
-                    )
-                }
+                Text(
+                    "This account already has a backup from ${prettyTime(found.updatedAt)}, " +
+                        "and this phone also has its own data. Which one do you want to keep?"
+                )
             },
             confirmButton = {
-                TextButton(onClick = {
-                    state.restoreBackup(codeInput)
-                    restoring = false
-                }) { Text("Restore") }
+                TextButton(onClick = { state.resolveConflict(true) }) { Text("Use the online backup") }
             },
-            dismissButton = { TextButton(onClick = { restoring = false }) { Text("Cancel") } }
+            dismissButton = {
+                TextButton(onClick = { state.resolveConflict(false) }) { Text("Keep this phone's data") }
+            }
         )
     }
 }

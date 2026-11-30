@@ -3,10 +3,10 @@ package com.nur.calendar
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.SecureRandom
 import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 
 /** Backend used to share the calendar between two phones (Supabase). */
 object SyncConfig {
@@ -42,22 +42,9 @@ object Sync {
     fun pretty(code: String): String = code.chunked(4).joinToString("-")
 
     private fun rpc(fn: String, body: JSONObject): String {
-        val c = URL(SyncConfig.BASE_URL.trimEnd('/') + "/rest/v1/rpc/" + fn).openConnection() as HttpURLConnection
-        c.requestMethod = "POST"
-        c.connectTimeout = 15000
-        c.readTimeout = 15000
-        c.setRequestProperty("apikey", SyncConfig.ANON_KEY)
-        if (SyncConfig.ANON_KEY.startsWith("eyJ")) {
-            c.setRequestProperty("Authorization", "Bearer " + SyncConfig.ANON_KEY)
-        }
-        c.setRequestProperty("Content-Type", "application/json")
-        c.doOutput = true
-        c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-        val code = c.responseCode
-        val stream = if (code in 200..299) c.inputStream else c.errorStream
-        val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
-        if (code !in 200..299) throw IOException("HTTP $code $text")
-        return text
+        val r = Net.request("POST", "/rest/v1/rpc/$fn", body.toString())
+        if (r.code !in 200..299) throw IOException("HTTP ${r.code} ${r.text}")
+        return r.text
     }
 
     fun push(code: String, d: AppData) {
@@ -75,11 +62,11 @@ object Sync {
         rpc("delete_share", JSONObject().put("p_code", code))
     }
 
-    // ───────── Full backup (includes symptoms, moods and notes) ─────────
+    // ───────── Account backup (full data, signed-in users only) ─────────
 
     data class Backup(val data: AppData, val updatedAt: String)
 
-    fun pushBackup(code: String, d: AppData) {
+    private fun fullPayload(d: AppData): JSONObject {
         val period = JSONArray()
         d.periodDays.sorted().forEach { period.put(it.toString()) }
         val p = JSONObject()
@@ -90,18 +77,35 @@ object Sync {
         p.put("mon", d.mondayFirst)
         p.put("ram", ramadansToJson(d.ramadans))
         if (d.syncRole == "owner") p.put("scode", d.syncCode)
-        rpc("put_backup", JSONObject().put("p_code", code).put("p_data", p))
+        return p
     }
 
-    fun deleteBackup(code: String) {
-        rpc("delete_backup", JSONObject().put("p_code", code))
+    fun pushAccount(s: Session, d: AppData) {
+        val body = JSONObject()
+            .put("data", fullPayload(d))
+            .put("updated_at", OffsetDateTime.now(ZoneOffset.UTC).toString())
+        val r = Net.request(
+            "POST", "/rest/v1/user_data?on_conflict=user_id", body.toString(), s.access,
+            mapOf("Prefer" to "resolution=merge-duplicates,return=minimal")
+        )
+        if (r.code == 401) throw AuthException("Please sign in again.")
+        if (r.code !in 200..299) throw IOException("HTTP ${r.code} ${r.text}")
     }
 
-    /** Returns null if the code does not exist. */
-    fun pullBackup(code: String): Backup? {
-        val txt = rpc("get_backup", JSONObject().put("p_code", code)).trim()
-        if (txt.isEmpty() || txt == "null") return null
-        val o = JSONObject(txt)
+    fun deleteAccountData(s: Session) {
+        val r = Net.request("DELETE", "/rest/v1/user_data?user_id=eq.${s.userId}", null, s.access)
+        if (r.code == 401) throw AuthException("Please sign in again.")
+        if (r.code !in 200..299) throw IOException("HTTP ${r.code} ${r.text}")
+    }
+
+    /** Returns null if this account has no backup yet. */
+    fun pullAccount(s: Session): Backup? {
+        val r = Net.request("GET", "/rest/v1/user_data?select=data,updated_at&limit=1", null, s.access)
+        if (r.code == 401) throw AuthException("Please sign in again.")
+        if (r.code !in 200..299) throw IOException("HTTP ${r.code} ${r.text}")
+        val arr = JSONArray(r.text)
+        if (arr.length() == 0) return null
+        val o = arr.getJSONObject(0)
         val data = o.getJSONObject("data")
         val period = mutableSetOf<LocalDate>()
         data.optJSONArray("period")?.let { a ->

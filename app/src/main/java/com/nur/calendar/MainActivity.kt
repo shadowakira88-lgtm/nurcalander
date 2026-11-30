@@ -41,9 +41,16 @@ class AppState(private val context: Context) {
     // Sharing state
     var syncStatus by mutableStateOf("")
 
-    // Backup state (kept in memory only, so saving it never triggers another backup)
-    var backupStatus by mutableStateOf("")
+    // Account + backup state (kept out of AppData, so saving it never triggers another backup)
+    private val sessionStore = SessionStore(context)
+    private val authLock = Any()
+    var session by mutableStateOf(sessionStore.load())
+        private set
+    var accountStatus by mutableStateOf("")
     var lastBackupAt by mutableStateOf("")
+    var busy by mutableStateOf(false)
+    /** A backup found on sign-in while this phone already has its own data. */
+    var conflict by mutableStateOf<Sync.Backup?>(null)
 
     private var pushScheduled = false
 
@@ -85,7 +92,7 @@ class AppState(private val context: Context) {
         if (!SyncConfig.enabled) return
         val d = data
         val share = d.syncRole == "owner"
-        val backup = d.backupCode.isNotEmpty() && d.syncRole != "viewer"
+        val backup = session != null && d.syncRole != "viewer"
         if (!share && !backup) return
         synchronized(this) {
             if (pushScheduled) return
@@ -95,88 +102,154 @@ class AppState(private val context: Context) {
             Thread.sleep(2000)
             synchronized(this) { pushScheduled = false }
             pushNow()
-            pushBackupNow()
+            pushAccountNow()
         }
     }
 
-    private fun pushBackupNow() {
+    /** Blocking. Returns a session whose token is still valid, refreshing it when needed. */
+    private fun freshSession(): Session? {
+        synchronized(authLock) {
+            val s = session ?: return null
+            if (System.currentTimeMillis() / 1000 < s.expiresAt - 60) return s
+            return try {
+                val n = AuthApi.refresh(s)
+                session = n
+                sessionStore.save(n)
+                n
+            } catch (e: AuthException) {
+                session = null
+                sessionStore.save(null)
+                accountStatus = "Your session expired. Please sign in again."
+                null
+            } catch (e: Exception) {
+                s // network problem: keep the old session and retry later
+            }
+        }
+    }
+
+    private fun nowIso(): String = java.time.OffsetDateTime.now().toString()
+
+    private fun pushAccountNow() {
         val d = data
-        if (d.backupCode.isEmpty() || d.syncRole == "viewer" || !SyncConfig.enabled) return
+        if (d.syncRole == "viewer" || !SyncConfig.enabled) return
+        val s = freshSession() ?: return
         try {
-            Sync.pushBackup(d.backupCode, d)
-            lastBackupAt = java.time.OffsetDateTime.now().toString()
-            backupStatus = "Backup is up to date"
+            Sync.pushAccount(s, d)
+            lastBackupAt = nowIso()
+            accountStatus = "Backup is up to date"
         } catch (e: Exception) {
-            backupStatus = "Couldn't reach the server. It will retry on the next change."
+            accountStatus = "Couldn't reach the server. It will retry on the next change."
         }
     }
 
     fun backupNow() {
-        if (data.backupCode.isEmpty()) return
-        backupStatus = "Backing up…"
-        thread { pushBackupNow() }
+        if (session == null) return
+        accountStatus = "Backing up…"
+        thread { pushAccountNow() }
     }
 
-    fun startBackup() {
+    fun signIn(email: String, password: String) = authenticate(email, password, create = false)
+
+    fun createAccount(email: String, password: String) = authenticate(email, password, create = true)
+
+    private fun authenticate(emailIn: String, password: String, create: Boolean) {
+        val email = emailIn.trim()
         if (!SyncConfig.enabled) {
-            backupStatus = "Backup isn't set up yet."
+            accountStatus = "Online accounts aren't set up yet."
             return
         }
-        change { it.copy(backupCode = Sync.newCode()) }
-        backupNow()
-    }
-
-    fun stopBackup() {
-        val d = data
-        if (d.backupCode.isNotEmpty() && SyncConfig.enabled) {
-            thread {
-                try {
-                    Sync.deleteBackup(d.backupCode)
-                } catch (e: Exception) {
-                    // best effort
-                }
-            }
-        }
-        change { it.copy(backupCode = "") }
-        lastBackupAt = ""
-        backupStatus = ""
-    }
-
-    /** Replaces everything on this phone with the backup stored under [input]. */
-    fun restoreBackup(input: String) {
-        val code = Sync.normalize(input)
-        if (!SyncConfig.enabled) {
-            backupStatus = "Backup isn't set up yet."
+        if (!email.contains("@") || email.length < 5) {
+            accountStatus = "Please enter a valid email address."
             return
         }
-        if (code.length != 12) {
-            backupStatus = "The recovery code has 12 characters."
+        if (password.length < 6) {
+            accountStatus = "The password must be at least 6 characters."
             return
         }
-        backupStatus = "Restoring…"
+        busy = true
+        accountStatus = if (create) "Creating account…" else "Signing in…"
         thread {
             try {
-                val r = Sync.pullBackup(code)
-                if (r == null) {
-                    backupStatus = "Recovery code not found. Please check it and try again."
+                val s = if (create) AuthApi.signUp(email, password) else AuthApi.signIn(email, password)
+                if (s == null) {
+                    accountStatus = "Account created. Please confirm your email address, then sign in."
                 } else {
-                    change { r.data.copy(backupCode = code) }
-                    backupStatus = "Restored. Your data is back on this phone."
+                    synchronized(authLock) {
+                        session = s
+                        sessionStore.save(s)
+                    }
+                    afterSignIn(s)
                 }
+            } catch (e: AuthException) {
+                accountStatus = e.message ?: "Couldn't sign in."
             } catch (e: Exception) {
-                backupStatus = "Couldn't connect. Check the internet and try again."
+                accountStatus = "Couldn't connect. Check the internet and try again."
             }
+            busy = false
         }
     }
 
-    private fun pushNow() {
-        val d = data
-        if (d.syncRole != "owner" || d.syncCode.isEmpty()) return
+    private fun afterSignIn(s: Session) {
         try {
-            Sync.push(d.syncCode, d)
-            syncStatus = "Shared · up to date"
+            val remote = Sync.pullAccount(s)
+            val local = data
+            val localEmpty = local.periodDays.isEmpty() && local.logs.isEmpty() && local.ramadans.isEmpty()
+            if (remote == null) {
+                Sync.pushAccount(s, local)
+                lastBackupAt = nowIso()
+                accountStatus = "Signed in. Your data is now backed up."
+            } else if (localEmpty) {
+                change { remote.data }
+                lastBackupAt = remote.updatedAt
+                accountStatus = "Welcome back! Your data has been restored."
+            } else {
+                conflict = remote
+                accountStatus = "A backup was found for this account."
+            }
         } catch (e: Exception) {
-            syncStatus = "Couldn't reach the server. It will retry on the next change."
+            accountStatus = "Signed in, but couldn't reach the backup. Please try again later."
+        }
+    }
+
+    /** The user chose between the backup found online and the data already on this phone. */
+    fun resolveConflict(restore: Boolean) {
+        val r = conflict ?: return
+        conflict = null
+        if (restore) {
+            change { r.data }
+            lastBackupAt = r.updatedAt
+            accountStatus = "Restored from your online backup."
+        } else {
+            accountStatus = "Keeping the data on this phone."
+            backupNow()
+        }
+    }
+
+    fun signOut() {
+        synchronized(authLock) {
+            session = null
+            sessionStore.save(null)
+        }
+        conflict = null
+        lastBackupAt = ""
+        accountStatus = ""
+    }
+
+    fun deleteOnlineBackup() {
+        accountStatus = "Deleting…"
+        thread {
+            val s = freshSession()
+            if (s == null) {
+                accountStatus = "Please sign in again first."
+                return@thread
+            }
+            try {
+                Sync.deleteAccountData(s)
+                lastBackupAt = ""
+                accountStatus = "Your online backup was deleted. A new backup is made when you next change something."
+            } catch (e: Exception) {
+                accountStatus = "Couldn't delete the backup. Please try again."
+            }
         }
     }
 

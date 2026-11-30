@@ -253,6 +253,17 @@ class AppState(private val context: Context) {
         }
     }
 
+    private fun pushNow() {
+        val d = data
+        if (d.syncRole != "owner" || d.syncCode.isEmpty()) return
+        try {
+            Sync.push(d.syncCode, d)
+            syncStatus = "Shared · up to date"
+        } catch (e: Exception) {
+            syncStatus = "Couldn't reach the server. It will retry on the next change."
+        }
+    }
+
     /** Owner: upload now. Viewer: download now. */
     fun refreshSync() {
         val d = data

@@ -10,8 +10,8 @@ import java.time.LocalDate
 
 /** Backend used to share the calendar between two phones (Supabase). */
 object SyncConfig {
-    const val BASE_URL: String = ""
-    const val ANON_KEY: String = ""
+    const val BASE_URL: String = "https://iymtwfportqhexgymvsl.supabase.co"
+    const val ANON_KEY: String = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Iml5bXR3ZnBvcnRxaGV4Z3ltdnNsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU1NTMyMjksImV4cCI6MjExMTEyOTIyOX0.5LOHJ_UJ79Mlz-FXTA7xXLxEDciMFnt_FDNFLyCZ140"
     val enabled: Boolean get() = BASE_URL.isNotBlank() && ANON_KEY.isNotBlank()
 }
 
